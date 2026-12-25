@@ -186,6 +186,7 @@ mod imp {
     static TOP_INSET_BITS: AtomicU32 = AtomicU32::new(0);
     static BOTTOM_INSET_BITS: AtomicU32 = AtomicU32::new(0);
     static VM_KEY_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static APP_IN_FOREGROUND: AtomicBool = AtomicBool::new(true);
 
     pub fn set_internal_data_path(path: PathBuf) {
         let _ = INTERNAL_DATA_PATH.set(path);
@@ -193,6 +194,10 @@ mod imp {
 
     pub fn set_vm_key_capture_active(active: bool) {
         VM_KEY_CAPTURE_ACTIVE.store(active, Ordering::Relaxed);
+    }
+
+    pub fn is_app_in_foreground() -> bool {
+        APP_IN_FOREGROUND.load(Ordering::Relaxed)
     }
 
     fn clear_exception(env: &mut JNIEnv<'_>) {
@@ -321,6 +326,22 @@ mod imp {
         }
     }
 
+    #[no_mangle]
+    pub extern "system" fn Java_com_rustbox_vm_MainActivity_nativeSetAppInForeground(
+        _env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        foreground: jboolean,
+    ) {
+        APP_IN_FOREGROUND.store(foreground != 0, Ordering::Relaxed);
+    }
+
+    pub fn request_battery_unrestricted() {
+        let _ = with_main_activity(|env, activity| {
+            env.call_method(activity, "requestBatteryUnrestricted", "()V", &[])?;
+            Ok(())
+        });
+    }
+
     pub fn request_storage_permission() {
         let _ = with_main_activity(|env, activity| {
             env.call_method(activity, "requestStoragePermission", "()V", &[])?;
@@ -402,19 +423,8 @@ mod imp {
     where
         F: FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<R, jni::errors::Error>,
     {
-        if let Some(global) = ACTIVITY_REF.lock().ok().and_then(|g| g.as_ref().cloned()) {
-            return with_attached_vm(|env| f(env, global.as_obj()));
-        }
-        with_attached_vm(|env| {
-            let ctx = ndk_context::android_context();
-            if ctx.context().is_null() {
-                return Err(jni::errors::Error::NullPtr("null activity context"));
-            }
-            let act_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-            let res = f(env, &act_obj);
-            std::mem::forget(act_obj);
-            res
-        })
+        let global = ACTIVITY_REF.lock().ok().and_then(|g| g.as_ref().cloned())?;
+        with_attached_vm(|env| f(env, global.as_obj()))
     }
 
     /// Queries Application.getFilesDir().getAbsolutePath() safely from ndk_context.
@@ -519,6 +529,12 @@ mod imp {
     use std::path::PathBuf;
 
     pub fn set_vm_key_capture_active(_active: bool) {}
+
+    pub fn is_app_in_foreground() -> bool {
+        true
+    }
+
+    pub fn request_battery_unrestricted() {}
 
     pub fn get_safe_insets_dp() -> (f32, f32) {
         (0.0, 0.0)

@@ -74,6 +74,7 @@ pub struct VncClient {
     pub fb: Arc<Mutex<Framebuffer>>,
     pub connected: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
     writer: Arc<Mutex<Option<TcpStream>>>,
     input_tx: Sender<InputCmd>,
 }
@@ -85,6 +86,7 @@ impl VncClient {
             fb: Arc::new(Mutex::new(Framebuffer::default())),
             connected: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
             writer: Arc::new(Mutex::new(None)),
             input_tx,
         });
@@ -212,6 +214,10 @@ impl VncClient {
             }
         });
         client
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
     }
 
     pub fn disconnect(&self) {
@@ -492,6 +498,11 @@ fn run_rfb_loop(s: &mut TcpStream, client: &VncClient) -> std::io::Result<()> {
 
     let mut incremental = false;
     while !client.stop_flag.load(Ordering::Relaxed) {
+        if client.paused.load(Ordering::Relaxed) {
+            incremental = false;
+            std::thread::sleep(Duration::from_millis(150));
+            continue;
+        }
         // Request FramebufferUpdate
         let mut req = [0u8; 10];
         req[0] = 3;
@@ -616,7 +627,7 @@ fn run_rfb_loop(s: &mut TcpStream, client: &VncClient) -> std::io::Result<()> {
             }
             _ => {}
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(45));
     }
     Ok(())
 }

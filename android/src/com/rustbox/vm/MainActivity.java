@@ -5,6 +5,7 @@ import android.app.NativeActivity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
@@ -24,6 +25,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -35,6 +37,13 @@ import java.io.InputStream;
 
 public class MainActivity extends NativeActivity {
     private static final String TAG = "RustBoxVM";
+    static {
+        try {
+            System.loadLibrary("rustbox_app");
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed loading librustbox_app.so", t);
+        }
+    }
     private static final int REQ_PICK_ISO = 4201;
     private static final int REQ_PERM_STORAGE = 4202;
     public static volatile MainActivity instance = null;
@@ -51,6 +60,7 @@ public class MainActivity extends NativeActivity {
     private static native boolean nativeShouldInterceptKey();
     private static native boolean nativeOnMouseEvent(float xPx, float yPx, int buttonState, float vscroll, float hscroll, boolean forceCapture);
     private static native void nativeSetIsoCopyProgress(long copiedBytes, long totalBytes, String errorMsg);
+    private static native void nativeSetAppInForeground(boolean foreground);
 
     private class InputBridgeEditText extends EditText {
         private String composing = "";
@@ -214,11 +224,8 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        try {
-            android.content.Intent svc = new android.content.Intent(this, MainActivity.VmKeepAliveService.class);
-            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
-            else startService(svc);
-        } catch (Throwable ignored) {}
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        ensureKeepAliveService();
         instance = this;
         try {
             inputBridgeView = new InputBridgeEditText(this);
@@ -230,7 +237,8 @@ public class MainActivity extends NativeActivity {
             File dir = getFilesDir();
             String path = dir != null ? dir.getAbsolutePath() : "";
             nativeAttachActivity(this, path);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeAttachActivity failed", t);
         }
 
         try {
@@ -250,6 +258,53 @@ public class MainActivity extends NativeActivity {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private void ensureKeepAliveService() {
+        try {
+            Intent svc = new Intent(this, MainActivity.VmKeepAliveService.class);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
+            else startService(svc);
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureKeepAliveService failed", t);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        ensureKeepAliveService();
+        try {
+            nativeSetAppInForeground(true);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        try {
+            nativeSetAppInForeground(false);
+        } catch (Throwable ignored) {
+        }
+        super.onPause();
+    }
+
+    public void requestBatteryUnrestricted() {
+        runOnUiThread(() -> {
+            try {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+                    if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                        Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                        intent.setData(Uri.parse("package:" + getPackageName()));
+                        startActivity(intent);
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "requestBatteryUnrestricted failed", t);
+            }
+        });
     }
 
     @Override
@@ -725,7 +780,15 @@ public class MainActivity extends NativeActivity {
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build();
-            startForeground(101, notif);
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                } else {
+                    startForeground(101, notif);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "startForeground failed", t);
+            }
             return START_STICKY;
         }
 

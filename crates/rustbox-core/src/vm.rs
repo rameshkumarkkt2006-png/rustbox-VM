@@ -107,8 +107,8 @@ impl VmConfig {
         let (ram_mb, cpus, disk_size_gb, driver_mode, tpm_mode) = match (arch, guest_os) {
             (Arch::Aarch64, GuestOs::Linux) => (512, 2, 16, DriverMode::VirtioAccelerated, TpmMode::Disabled),
             (Arch::X86_64, GuestOs::Linux) => (512, 2, 16, DriverMode::CompatNoDriver, TpmMode::Disabled),
-            (Arch::Aarch64, GuestOs::Windows) => (2048, 4, 40, DriverMode::CompatNoDriver, TpmMode::BypassUnattendIso),
-            (Arch::X86_64, GuestOs::Windows) => (2048, 2, 40, DriverMode::CompatNoDriver, TpmMode::BypassUnattendIso),
+            (Arch::Aarch64, GuestOs::Windows) => (1536, 2, 40, DriverMode::CompatNoDriver, TpmMode::BypassUnattendIso),
+            (Arch::X86_64, GuestOs::Windows) => (1536, 2, 40, DriverMode::CompatNoDriver, TpmMode::BypassUnattendIso),
         };
         Self {
             id,

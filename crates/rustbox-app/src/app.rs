@@ -13,7 +13,20 @@ use rustbox_core::vnc::{keysym, VncClient};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Default)]
+struct GlobalVmRegistry {
+    running: HashMap<String, RunningVm>,
+    vm_logs: HashMap<String, Arc<Mutex<Vec<String>>>>,
+    vnc_clients: HashMap<String, Arc<VncClient>>,
+}
+
+static GLOBAL_VMS: OnceLock<Mutex<GlobalVmRegistry>> = OnceLock::new();
+
+fn global_vms() -> &'static Mutex<GlobalVmRegistry> {
+    GLOBAL_VMS.get_or_init(|| Mutex::new(GlobalVmRegistry::default()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -155,6 +168,15 @@ impl RustBoxApp {
         }
 
         let engine = EnginePaths::detect(&data_dir);
+        let (running, vm_logs, vnc_clients) = if let Ok(mut reg) = global_vms().lock() {
+            (
+                std::mem::take(&mut reg.running),
+                std::mem::take(&mut reg.vm_logs),
+                std::mem::take(&mut reg.vnc_clients),
+            )
+        } else {
+            (HashMap::new(), HashMap::new(), HashMap::new())
+        };
 
         Self {
             data_dir,
@@ -163,9 +185,9 @@ impl RustBoxApp {
             engine,
             catalog: builtin_catalog(),
             active_tab: Tab::Summary,
-            running: HashMap::new(),
-            vm_logs: HashMap::new(),
-            vnc_clients: HashMap::new(),
+            running,
+            vm_logs,
+            vnc_clients,
             vnc_texture: None,
             last_fb_gen: 0,
             last_fb_dims: (0, 0),
@@ -224,10 +246,17 @@ impl RustBoxApp {
             if vm.is_running() {
                 return true;
             }
+            let mut last_err = None;
             if let Ok(lines) = vm.logs.lock() {
                 for line in lines.iter() {
-                    log::info!("[VM:{id}] {line}");
+                    log::error!("[VM:{id}] {line}");
+                    if line.contains("[stderr]") || line.contains("[exit]") || line.contains("[err]") {
+                        last_err = Some(line.clone());
+                    }
                 }
+            }
+            if let Some(err) = last_err {
+                self.toast = Some(format!("VM stopped: {err}"));
             }
             self.running.remove(id);
             if let Some(c) = self.vnc_clients.remove(id) {
@@ -495,8 +524,8 @@ impl RustBoxApp {
             let detected = detect_iso_metadata(&dest);
             let (arch, guest_os) = forced_preset.unwrap_or((detected.arch, detected.guest_os));
             let (ram_mb, disk_gb, driver_mode, tpm_mode) = match guest_os {
-                GuestOs::Windows => (2048, 40, DriverMode::CompatNoDriver, TpmMode::BypassUnattendIso),
-                GuestOs::Linux => (1024, 16, DriverMode::CompatNoDriver, TpmMode::Disabled),
+                GuestOs::Windows => (1536, 40, DriverMode::CompatNoDriver, TpmMode::BypassUnattendIso),
+                GuestOs::Linux => (1536, 24, DriverMode::VirtioAccelerated, TpmMode::Disabled),
             };
             if let Ok(mut guard) = done_clone.lock() {
                 *guard = Some(Ok(CompletedJob::IsoReadyForVm {
@@ -529,8 +558,8 @@ impl RustBoxApp {
         let detected = detect_iso_metadata(path);
         let (arch, guest_os) = forced_preset.unwrap_or((detected.arch, detected.guest_os));
         let (ram_mb, cpus, disk_gb, driver_mode, tpm_mode) = match guest_os {
-            GuestOs::Windows => (2048, 4, 40, DriverMode::CompatNoDriver, TpmMode::BypassUnattendIso),
-            GuestOs::Linux => (1024, 2, 16, DriverMode::CompatNoDriver, TpmMode::Disabled),
+            GuestOs::Windows => (1536, 2, 40, DriverMode::CompatNoDriver, TpmMode::BypassUnattendIso),
+            GuestOs::Linux => (1536, 2, 24, DriverMode::VirtioAccelerated, TpmMode::Disabled),
         };
         self.create_vm_entry(
             detected.suggested_name,
@@ -639,7 +668,8 @@ impl RustBoxApp {
                             self.toast = Some("Downloaded VirtIO drivers ISO.".into());
                         }
                     } else {
-                        let cpus = if guest_os == GuestOs::Windows { 4 } else { 2 };
+                        // 2 vCPUs stays on big cores on mobile big.LITTLE SoCs under TCG
+                        let cpus = 2;
                         self.create_vm_entry(
                             name,
                             arch,
@@ -662,10 +692,25 @@ impl RustBoxApp {
     }
 }
 
+impl Drop for RustBoxApp {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = global_vms().lock() {
+            reg.running = std::mem::take(&mut self.running);
+            reg.vm_logs = std::mem::take(&mut self.vm_logs);
+            reg.vnc_clients = std::mem::take(&mut self.vnc_clients);
+        }
+    }
+}
+
 impl eframe::App for RustBoxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_async_events();
         android_bridge::set_vm_canvas_bounds(None);
+
+        let fg = android_bridge::is_app_in_foreground();
+        for vnc in self.vnc_clients.values() {
+            vnc.set_paused(!fg);
+        }
 
         // Repaint smoothly while VM or download job is active
         let selected_running = self
@@ -1008,6 +1053,9 @@ impl RustBoxApp {
                 self.store.vms.retain(|v| v.id != id);
                 self.store.selected_id = self.store.vms.first().map(|v| v.id.clone());
                 self.save_store();
+            }
+            if cfg!(target_os = "android") && ui.button("Allow Background Run").clicked() {
+                android_bridge::request_battery_unrestricted();
             }
         });
     }

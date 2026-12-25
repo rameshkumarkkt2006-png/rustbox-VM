@@ -422,26 +422,49 @@ pub fn build_qemu_command_args(
         args.push(share.display().to_string());
     }
 
+    let has_kvm = std::path::Path::new("/dev/kvm").exists()
+        && std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok();
+
     // Machine & CPU configuration
     match cfg.arch {
         Arch::Aarch64 => {
             args.extend(["-machine".into(), "virt,gic-version=max".into()]);
-            args.extend(["-cpu".into(), "max,pauth-impdef=on,sve=off".into()]);
+            if has_kvm {
+                args.extend(["-cpu".into(), "host".into()]);
+            } else if cfg.guest_os == GuestOs::Linux {
+                // Cortex-A72 (ARMv8.0) avoids slow software PAuth/SVE/SME/MTE emulation in TCG
+                args.extend(["-cpu".into(), "cortex-a72".into()]);
+            } else {
+                // Windows ARM64 keeps max features with PAuth & SVE disabled
+                args.extend(["-cpu".into(), "max,pauth=off,sve=off".into()]);
+            }
         }
         Arch::X86_64 => {
             args.extend(["-machine".into(), "q35".into()]);
-            args.extend(["-cpu".into(), "max".into()]);
+            if has_kvm {
+                args.extend(["-cpu".into(), "host".into()]);
+            } else {
+                // x86-64-v2 + AES (SSE4.2, POPCNT, CX16, LAHF) without slow software AVX/AVX-512 emulation
+                args.extend(["-cpu".into(), "Westmere".into()]);
+            }
         }
     }
 
-    if std::path::Path::new("/dev/kvm").exists() && std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok() {
+    if has_kvm {
         args.extend(["-accel".into(), "kvm".into()]);
     } else {
-        let tb_mb = if cfg.ram_mb >= 1024 { 256 } else { 128 };
+        let tb_mb = recommended_tcg_tb_size_mb(cfg.ram_mb);
         args.extend(["-accel".into(), format!("tcg,thread=multi,tb-size={tb_mb}")]);
     }
     args.extend(["-smp".into(), cfg.cpus.max(1).to_string()]);
     args.extend(["-m".into(), format!("{}M", cfg.ram_mb.max(128))]);
+    if cfg.arch == Arch::X86_64 {
+        args.extend(["-boot".into(), "menu=off".into()]);
+    }
     if cfg.guest_os == GuestOs::Windows {
         args.extend(["-rtc".into(), "base=localtime".into()]);
     }
@@ -479,18 +502,23 @@ pub fn build_qemu_command_args(
     }
 
     // Storage (Compat mode uses AHCI/SATA so Windows/Linux setup ALWAYS sees disk without drivers;
-    // cache=writeback + aio=threads speeds up Windows/Ubuntu installs on mobile flash storage)
+    // cache=unsafe + aio=threads eliminates blocking fsync stalls on mobile UFS/eMMC flash during installs)
     let fmt = match cfg.disk_format {
         DiskFormat::Qcow2 => "qcow2",
         DiskFormat::Raw => "raw",
     };
+    let use_iothread = matches!(cfg.driver_mode, DriverMode::VirtioAccelerated);
+    if use_iothread {
+        args.extend(["-object".into(), "iothread,id=io0".into()]);
+    }
+
     match cfg.driver_mode {
         DriverMode::CompatNoDriver => {
             args.extend(["-device".into(), "ich9-ahci,id=ahci".into()]);
             args.extend([
                 "-drive".into(),
                 format!(
-                    "id=disk0,if=none,format={fmt},cache=writeback,aio=threads,file={}",
+                    "id=disk0,if=none,format={fmt},cache=unsafe,aio=threads,file={}",
                     cfg.disk_path.display()
                 ),
             ]);
@@ -500,14 +528,14 @@ pub fn build_qemu_command_args(
             args.extend([
                 "-drive".into(),
                 format!(
-                    "id=disk0,if=none,format={fmt},cache=writeback,aio=threads,file={}",
+                    "id=disk0,if=none,format={fmt},cache=unsafe,aio=threads,file={}",
                     cfg.disk_path.display()
                 ),
             ]);
             if matches!(cfg.guest_os, GuestOs::Windows) {
                 args.extend(["-device".into(), "nvme,serial=rustbox0,drive=disk0".into()]);
             } else {
-                args.extend(["-device".into(), "virtio-blk-pci,drive=disk0".into()]);
+                args.extend(["-device".into(), "virtio-blk-pci,drive=disk0,iothread=io0".into()]);
             }
         }
     }
@@ -519,16 +547,22 @@ pub fn build_qemu_command_args(
                 DriverMode::CompatNoDriver => {
                     args.extend([
                         "-drive".into(),
-                        format!("id=cd0,if=none,media=cdrom,readonly=on,file={}", iso.display()),
+                        format!(
+                            "id=cd0,if=none,media=cdrom,readonly=on,cache=unsafe,aio=threads,file={}",
+                            iso.display()
+                        ),
                     ]);
                     args.extend(["-device".into(), "ide-cd,drive=cd0,bus=ahci.1,bootindex=1".into()]);
                 }
                 DriverMode::VirtioAccelerated => {
                     args.extend([
                         "-drive".into(),
-                        format!("id=cd0,if=none,media=cdrom,readonly=on,file={}", iso.display()),
+                        format!(
+                            "id=cd0,if=none,media=cdrom,readonly=on,cache=unsafe,aio=threads,file={}",
+                            iso.display()
+                        ),
                     ]);
-                    args.extend(["-device".into(), "virtio-scsi-pci,id=scsi0".into()]);
+                    args.extend(["-device".into(), "virtio-scsi-pci,id=scsi0,iothread=io0".into()]);
                     if matches!(cfg.guest_os, GuestOs::Windows) {
                         args.extend(["-device".into(), "usb-storage,drive=cd0,bootindex=1".into()]);
                     } else {
@@ -575,6 +609,10 @@ pub fn build_qemu_command_args(
         DriverMode::VirtioAccelerated => "virtio-net-pci",
     };
     args.extend(["-device".into(), format!("{nic},netdev=net0")]);
+    if cfg.guest_os == GuestOs::Linux {
+        // Fast hardware RNG entropy source prevents systemd/apt/crypto boot stalls under TCG
+        args.extend(["-device".into(), "virtio-rng-pci".into()]);
+    }
 
     // Optional virtual TPM 2.0 via swtpm
     if let Some(sock) = swtpm_socket {
@@ -596,6 +634,31 @@ pub fn build_qemu_command_args(
         args.push(tok.to_string());
     }
     args
+}
+
+fn host_mem_available_mb() -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+fn recommended_tcg_tb_size_mb(guest_ram_mb: u32) -> u32 {
+    // Keep JIT code cache sized so Android doesn't spill QEMU into zRAM swap
+    if let Some(avail) = host_mem_available_mb() {
+        if avail < (guest_ram_mb as u64) + 768 {
+            return 128;
+        }
+    }
+    if guest_ram_mb >= 2048 {
+        256
+    } else {
+        128
+    }
 }
 
 pub fn launch_vm(
@@ -777,6 +840,34 @@ pub fn launch_vm(
         spawn_log_reader(stderr, logs.clone(), "[stderr] ");
     }
 
+    // Brief startup check so immediate QEMU CLI/library/firmware failures surface immediately
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            if let Some(mut tpm) = swtpm_child.take() {
+                let _ = tpm.kill();
+                let _ = tpm.wait();
+            }
+            let detail = logs
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.iter()
+                        .rev()
+                        .find(|l| l.contains("[stderr]") || l.contains("error") || l.contains("Error"))
+                        .cloned()
+                })
+                .unwrap_or_else(|| format!("exit status {status}"));
+            let msg = format!("QEMU failed to start ({status}): {detail}");
+            push_log(format!("[err] {msg}"));
+            return Err(msg);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            push_log(format!("[warn] try_wait failed: {e}"));
+        }
+    }
+
     Ok(RunningVm {
         qemu: child,
         swtpm: swtpm_child,
@@ -855,12 +946,41 @@ Filename: pool/main/z/zlib.deb
             share_qemu_dir: None,
             lib_dir: None,
         };
-        let mut args = build_qemu_command_args(&cfg, &engine, Some(&bypass), None);
+        let args = build_qemu_command_args(&cfg, &engine, Some(&bypass), None);
         let joined = args.join(" ");
         assert!(joined.contains("ich9-ahci"));
         assert!(joined.contains("e1000e"));
         assert!(joined.contains("ramfb"));
         assert!(joined.contains("rustbox_unit_bypass.iso"));
         let _ = fs::remove_file(&bypass);
+    }
+
+    #[test]
+    fn builds_fast_tcg_linux_x64_command() {
+        let tmp = std::env::temp_dir();
+        let mut cfg = VmConfig::new_default(
+            "zorin-x64".into(),
+            "Zorin OS".into(),
+            Arch::X86_64,
+            GuestOs::Linux,
+            &tmp,
+        );
+        cfg.ram_mb = 2048;
+        cfg.driver_mode = DriverMode::VirtioAccelerated;
+        let engine = EnginePaths {
+            root_dir: tmp.clone(),
+            qemu_aarch64: None,
+            qemu_x86_64: Some(PathBuf::from("/usr/bin/qemu-system-x86_64")),
+            swtpm: None,
+            share_qemu_dir: None,
+            lib_dir: None,
+        };
+        let args = build_qemu_command_args(&cfg, &engine, None, None);
+        let joined = args.join(" ");
+        assert!(joined.contains("cache=unsafe"));
+        assert!(joined.contains("virtio-rng-pci"));
+        assert!(joined.contains("virtio-blk-pci"));
+        assert!(joined.contains("iothread=io0"));
+        assert!(joined.contains("-boot menu=off"));
     }
 }
